@@ -1,0 +1,209 @@
+import SwiftUI
+
+// MARK: - Liquid Glass building blocks
+
+/// A titled section drawn on a Liquid Glass card.
+struct GlassCard<Content: View>: View {
+    var title: String? = nil
+    var symbol: String? = nil
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let title {
+                if let symbol {
+                    Label(title, systemImage: symbol).font(.headline)
+                } else {
+                    Text(title).font(.headline)
+                }
+            }
+            content
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .glassEffect(.regular, in: .rect(cornerRadius: 22))
+    }
+}
+
+/// Small glass capsule used for values and status.
+struct GlassChip: View {
+    let text: String
+    var tint: Color? = nil
+
+    var body: some View {
+        Text(text)
+            .font(.caption.weight(.medium).monospacedDigit())
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .glassEffect(tint.map { Glass.regular.tint($0.opacity(0.55)) } ?? .regular, in: .capsule)
+    }
+}
+
+/// Icon + title on the left, control on the right.
+struct ControlRow<Control: View>: View {
+    let title: String
+    let symbol: String
+    @ViewBuilder var control: Control
+
+    var body: some View {
+        HStack {
+            Label(title, systemImage: symbol).font(.callout)
+            Spacer(minLength: 12)
+            control
+        }
+    }
+}
+
+struct DisplayIcon: View {
+    let info: DisplayInfo
+    var size: CGFloat = 38
+
+    var body: some View {
+        Image(systemName: info.isBuiltin ? "laptopcomputer" : "display")
+            .font(.system(size: size * 0.46, weight: .medium))
+            .foregroundStyle(info.hiDPIActive ? Color.white : Color.primary)
+            .frame(width: size, height: size)
+            .glassEffect(info.hiDPIActive ? Glass.regular.tint(.accentColor) : .regular,
+                         in: .rect(cornerRadius: size * 0.3))
+    }
+}
+
+// MARK: - Controls
+
+/// Slider that steps through a list of resolutions ("文字更大" ↔ "空间更大").
+struct ResolutionSlider: View {
+    @EnvironmentObject var manager: DisplayManager
+    let info: DisplayInfo
+    @State private var index: Double = 0
+    @State private var editing = false
+
+    private var modes: [DisplayMode] { info.sliderModes }
+    private var currentIndex: Int {
+        guard let c = info.current else { return 0 }
+        return modes.firstIndex(where: { $0.width == c.width && $0.height == c.height }) ?? 0
+    }
+    /// `index` kept inside the current list, which can shrink while the view is alive.
+    private var clamped: Int { min(max(Int(index.rounded()), 0), max(modes.count - 1, 0)) }
+
+    var body: some View {
+        if modes.count > 1 {
+            VStack(spacing: 6) {
+                HStack {
+                    Label("分辨率", systemImage: "arrow.up.left.and.arrow.down.right").font(.callout)
+                    Spacer()
+                    GlassChip(text: modes[clamped].label)
+                }
+                // No `step:` so the system doesn't draw its own faint dots; we snap and draw clear ticks ourselves.
+                Slider(value: Binding(get: { Double(clamped) }, set: { index = $0.rounded() }),
+                       in: 0...Double(modes.count - 1)) { isEditing in
+                    editing = isEditing
+                    if !isEditing { manager.setMode(modes[clamped], on: info) }
+                }
+                .overlay { SliderTicks(count: modes.count) }
+                .padding(.bottom, 6)
+                HStack {
+                    Text("文字更大").font(.caption2).foregroundStyle(.tertiary)
+                    Spacer()
+                    Text("空间更大").font(.caption2).foregroundStyle(.tertiary)
+                }
+            }
+            .onAppear { index = Double(currentIndex) }
+            .onChange(of: info.current?.id) { _, _ in if !editing { index = Double(currentIndex) } }
+            .onChange(of: modes.count) { _, _ in if !editing { index = Double(currentIndex) } }
+        }
+    }
+}
+
+/// Clear tick marks under the track, aligned with where the thumb stops.
+struct SliderTicks: View {
+    let count: Int
+    private let inset: CGFloat = 11   // half the thumb width
+
+    var body: some View {
+        GeometryReader { g in
+            ForEach(0..<count, id: \.self) { i in
+                let x = inset + (g.size.width - 2 * inset) * CGFloat(i) / CGFloat(max(count - 1, 1))
+                Capsule()
+                    .fill(Color.primary.opacity(0.45))
+                    .frame(width: 2, height: 9)
+                    .position(x: x, y: g.size.height / 2 + 11)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+struct BrightnessSlider: View {
+    @EnvironmentObject var manager: DisplayManager
+    let info: DisplayInfo
+
+    var body: some View {
+        let binding = Binding<Double>(
+            get: { manager.brightness[info.uuid] ?? 1 },
+            set: { manager.setBrightness($0, for: info, persist: false) })
+        HStack(spacing: 10) {
+            Image(systemName: "sun.min").foregroundStyle(.secondary)
+            Slider(value: binding, in: 0.2...1) { editing in
+                if !editing { manager.saveBrightness() }
+            }
+            Image(systemName: "sun.max").foregroundStyle(.secondary)
+        }
+        .help("软件调光（伽马）。暂不支持硬件 DDC 亮度。")
+    }
+}
+
+struct HiDPIToggle: View {
+    @EnvironmentObject var manager: DisplayManager
+    let info: DisplayInfo
+
+    var body: some View {
+        Toggle("HiDPI", isOn: Binding(
+            get: { info.hiDPIActive },
+            set: { $0 ? manager.enableHiDPI(info) : manager.disableHiDPI(info) }))
+            .toggleStyle(.switch)
+    }
+}
+
+struct RefreshRatePicker: View {
+    @EnvironmentObject var manager: DisplayManager
+    let info: DisplayInfo
+
+    var body: some View {
+        if info.refreshRates.count > 1 {
+            ControlRow(title: "刷新率", symbol: "speedometer") {
+                Picker("", selection: Binding(
+                    get: { info.current?.refresh.rounded() ?? 60 },
+                    set: { manager.setRefresh($0, on: info) })) {
+                    ForEach(info.refreshRates, id: \.self) { Text("\(Int($0)) Hz").tag($0) }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .fixedSize()
+            }
+        }
+    }
+}
+
+struct RemoteModePicker: View {
+    @EnvironmentObject var manager: DisplayManager
+    let info: DisplayInfo
+
+    var body: some View {
+        ControlRow(title: "远控模式", symbol: "laptopcomputer.and.arrow.down") {
+            // Remote mode reshapes the virtual display, so it only applies while HiDPI is on.
+            // When off, show the saved choice (used the next time HiDPI is turned on).
+            Picker("", selection: Binding(
+                get: { info.hiDPIActive ? info.aspect : (manager.profiles[info.uuid]?.aspect ?? .panel) },
+                set: { if info.hiDPIActive { manager.setAspect($0, for: info) } })) {
+                ForEach(AspectPreset.allCases) { Text($0.label).tag($0) }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .fixedSize()
+            .disabled(!info.hiDPIActive)
+        }
+        .help(info.hiDPIActive
+              ? "让显示比例与你远控它的那台 Mac 一致，远控画面铺满窗口、没有黑边。"
+              : "远控模式需要先开启 HiDPI。")
+    }
+}

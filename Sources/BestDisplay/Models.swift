@@ -1,0 +1,112 @@
+import CoreGraphics
+import Foundation
+
+struct DisplayMode: Identifiable {
+    let cg: CGDisplayMode
+    var id: Int32 { cg.ioDisplayModeID }
+    var width: Int { cg.width }
+    var height: Int { cg.height }
+    var pixelWidth: Int { cg.pixelWidth }
+    var pixelHeight: Int { cg.pixelHeight }
+    var refresh: Double { cg.refreshRate }
+    var isHiDPI: Bool { cg.pixelWidth > cg.width }
+    var label: String { "\(width) × \(height)" }
+}
+
+/// Screen shape of the Mac you control this display from ("remote mode").
+enum AspectPreset: String, CaseIterable, Identifiable, Codable {
+    case panel, r16x9, r16x10, air13, air15, r3x2
+    var id: String { rawValue }
+    var ratio: Double? {
+        switch self {
+        case .panel: return nil
+        case .r16x9: return 16.0 / 9.0
+        case .air13: return 2560.0 / 1664.0
+        case .air15: return 2880.0 / 1864.0
+        case .r16x10: return 1.6
+        case .r3x2: return 1.5
+        }
+    }
+    var label: String {
+        switch self {
+        case .panel: return "关闭（跟随面板）"
+        case .r16x9: return "16:9"
+        case .air13: return "MacBook Air 13″"
+        case .air15: return "MacBook Air 15″"
+        case .r16x10: return "16:10"
+        case .r3x2: return "3:2"
+        }
+    }
+}
+
+struct DisplayInfo: Identifiable {
+    let id: CGDirectDisplayID
+    var uuid: String
+    var name: String
+    var isBuiltin: Bool
+    var isMain: Bool
+    /// Native panel resolution in pixels.
+    var nativeWidth: Int
+    var nativeHeight: Int
+    /// The display that actually owns the framebuffer (our virtual display when HiDPI is on).
+    var controlID: CGDirectDisplayID
+    var hiDPIActive: Bool
+    var current: DisplayMode?
+    /// Modes shown in the resolution slider, ascending by size.
+    var sliderModes: [DisplayMode]
+    var allModes: [DisplayMode]
+    /// Refresh rates available at the current size (Hz, ascending).
+    var refreshRates: [Double]
+    var aspect: AspectPreset
+
+    var subtitle: String {
+        guard let c = current else { return "—" }
+        var s = c.label
+        if c.isHiDPI { s += " · HiDPI" }
+        if c.refresh > 0 { s += " · \(Int(c.refresh.rounded())) Hz" }
+        return s
+    }
+}
+
+/// One saved HiDPI setup per physical display.
+struct HiDPIProfile: Codable, Equatable {
+    var displayUUID: String
+    var displayName: String
+    var enabled: Bool
+    var uiWidth: Int
+    var uiHeight: Int
+    var refresh: Double? = nil
+    var aspect: AspectPreset? = nil
+}
+
+enum HiDPIPresets {
+    /// "Looks like" sizes offered for a panel of the given native size.
+    static func sizes(nativeWidth w: Int, nativeHeight h: Int, aspect: Double? = nil) -> [(Int, Int)] {
+        let base = baseSizes(nativeWidth: w, nativeHeight: h)
+        guard let a = aspect, abs(a - Double(w) / Double(h)) > 0.01 else { return base }
+        // Remote mode: keep the heights, reshape the width to the controller's screen.
+        var out: [(Int, Int)] = []
+        for (_, uh) in base {
+            let uw = Int((Double(uh) * a / 8).rounded()) * 8
+            if !out.contains(where: { $0.0 == uw }) { out.append((uw, uh)) }
+        }
+        return out.sorted { $0.0 < $1.0 }
+    }
+
+    private static func baseSizes(nativeWidth w: Int, nativeHeight h: Int) -> [(Int, Int)] {
+        let scales = [2.0, 1.75, 1.6, 1.5, 4.0 / 3.0, 1.25]
+        var out: [(Int, Int)] = []
+        for s in scales {
+            let uw = Int((Double(w) / s / 8).rounded()) * 8
+            let uh = Int((Double(uw) * Double(h) / Double(w) / 2).rounded()) * 2
+            if !out.contains(where: { $0.0 == uw }) { out.append((uw, uh)) }
+        }
+        return out.sorted { $0.0 < $1.0 }
+    }
+
+    static func defaultSize(nativeWidth w: Int, nativeHeight h: Int, aspect: Double? = nil) -> (Int, Int) {
+        let list = sizes(nativeWidth: w, nativeHeight: h, aspect: aspect)
+        let want = Double(h) * 0.75
+        return list.min { abs(Double($0.1) - want) < abs(Double($1.1) - want) } ?? (w / 2, h / 2)
+    }
+}
