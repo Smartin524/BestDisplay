@@ -4,13 +4,14 @@
 
 *A macOS menu bar app that brings sharp HiDPI scaling to any display.*
 
-很多 2K / 1080p 外接显示器在 macOS 上没有 Retina（HiDPI）模式，调大字体只能用模糊的非整数缩放。Best Display 会创建一块 2 倍分辨率的虚拟显示器，把桌面按 2x 渲染后再镜像到你的实体面板上，在任何"看起来像"的尺寸下文字都保持清晰。
+Best Display 优先在实体外接屏上使用 macOS 提供的 HiDPI 档位。外接屏没有合适的档位，或远控需要自定义显示比例时，应用会使用 2 倍分辨率的虚拟显示器并镜像到实体屏。
 
 ## 功能
 
-- **HiDPI 清晰缩放**：一键开启，用滑块在"文字更大 ↔ 空间更大"之间切换尺寸。
+- **HiDPI 清晰缩放**：从「缩放模式」选择关闭、原生 HiDPI 或镜像 HiDPI。两种 HiDPI 模式分别记住缩放档位。原生模式下系统设置只列出实体屏。
 - **自动开启**：对没有自带 Retina 模式的外接显示器默认开启 HiDPI，并记住每块显示器的设置；插拔后自动恢复。
 - **刷新率**：开不开 HiDPI 都能切换。
+- **主显示器**：在菜单栏或设置窗口切换主显示器，保留屏幕排列及 HiDPI 镜像。
 - **远控模式**：把显示比例调成你远控它的那台 Mac（如 MacBook Air 13″/15″、16:10、3:2）的形状，远控画面铺满、没有黑边。
 - **软件调光**：通过伽马调节亮度（暂不支持硬件 DDC）。
 - **开机自启**，退出时自动恢复原来的显示状态。
@@ -18,7 +19,7 @@
 ## 系统要求
 
 - macOS 26 或更高（界面使用 Liquid Glass）
-- Swift 5.9+ / Xcode 26 命令行工具
+- Xcode 26 或更高（构建使用 Swift 和 `actool`）
 
 ## 编译与运行
 
@@ -28,6 +29,7 @@ open BestDisplay.app
 ```
 
 `build.sh` 会编译 release 版本，打包成只在菜单栏显示（无 Dock 图标）的 `BestDisplay.app`，并做 ad-hoc 签名。
+应用图标的浅色和深色版本可在 Icon Composer 中编辑，源文件为 `Resources/AppIcon.icon`。
 
 开发时也可以直接运行：
 
@@ -47,6 +49,8 @@ swift run
 设置环境变量 `BD_DEBUG=1` 可输出开启 HiDPI 过程中的调试信息。
 
 ## 原理
+
+原生模式直接切换实体屏在 macOS 中可用的 HiDPI 档位。以下步骤用于虚拟屏镜像模式。
 
 1. 用 CoreGraphics 的私有类 `CGVirtualDisplay` 创建一块约 220 ppi 的虚拟显示器，提供一组 2x 的"看起来像"尺寸（与 Sidecar、DeskPad 等使用的是同一套接口）。
 2. 把实体面板保持在原生分辨率，并设为镜像这块虚拟显示器。

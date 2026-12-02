@@ -5,7 +5,7 @@ struct MenuBarView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 9) {
             // The popover itself is the glass surface: sections are separated by dividers, not nested cards.
             ForEach(Array(manager.displays.enumerated()), id: \.element.id) { i, info in
                 if i > 0 { Divider() }
@@ -19,8 +19,8 @@ struct MenuBarView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            GlassEffectContainer(spacing: 8) {
-                HStack(spacing: 8) {
+            GlassEffectContainer(spacing: 6) {
+                HStack(spacing: 6) {
                     Button { manager.reload() } label: {
                         Label("刷新", systemImage: "arrow.clockwise")
                     }
@@ -41,10 +41,11 @@ struct MenuBarView: View {
                 }
                 .buttonStyle(.glass)
                 .labelStyle(.iconOnly)
+                .controlSize(.small)
             }
         }
-        .padding(18)
-        .frame(width: 360)
+        .padding(12)
+        .frame(width: 332)
     }
 }
 
@@ -52,17 +53,29 @@ struct DisplaySection: View {
     let info: DisplayInfo
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                DisplayIcon(info: info)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(info.name).font(.callout.weight(.semibold))
-                    Text(info.subtitle).font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                DisplayIcon(info: info, size: 32)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(info.name)
+                        .font(.callout.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(info.name)
+                    Text(info.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.9)
+                        .help(info.subtitle)
                 }
-                Spacer()
-                HiDPIToggle(info: info).labelsHidden()
+                Spacer(minLength: 2)
+                MainDisplayControl(info: info)
+                    .controlSize(.small)
+                    .fixedSize()
             }
-            ResolutionSlider(info: info)
+            HiDPIModePicker(info: info)
+            if info.isBuiltin || info.hiDPIActive { ResolutionSlider(info: info) }
             RefreshRatePicker(info: info)
             RemoteModePicker(info: info)
             BrightnessSlider(info: info)

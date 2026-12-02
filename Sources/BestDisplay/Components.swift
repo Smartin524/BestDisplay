@@ -9,7 +9,7 @@ struct GlassCard<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 8) {
             if let title {
                 if let symbol {
                     Label(title, systemImage: symbol).font(.headline)
@@ -20,8 +20,8 @@ struct GlassCard<Content: View>: View {
             content
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .glassEffect(.regular, in: .rect(cornerRadius: 22))
+        .padding(12)
+        .glassEffect(.regular, in: .rect(cornerRadius: 18))
     }
 }
 
@@ -48,7 +48,7 @@ struct ControlRow<Control: View>: View {
     var body: some View {
         HStack {
             Label(title, systemImage: symbol).font(.callout)
-            Spacer(minLength: 12)
+            Spacer(minLength: 8)
             control
         }
     }
@@ -70,6 +70,23 @@ struct DisplayIcon: View {
 
 // MARK: - Controls
 
+struct MainDisplayControl: View {
+    @EnvironmentObject var manager: DisplayManager
+    let info: DisplayInfo
+
+    var body: some View {
+        if info.isMain {
+            Label("主显示器", systemImage: "checkmark.circle.fill")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        } else {
+            Button("设为主显示器") { manager.setMainDisplay(info) }
+                .buttonStyle(.glass)
+                .disabled(!manager.changingHiDPI.isEmpty)
+        }
+    }
+}
+
 /// Slider that steps through a list of resolutions ("文字更大" ↔ "空间更大").
 struct ResolutionSlider: View {
     @EnvironmentObject var manager: DisplayManager
@@ -87,7 +104,7 @@ struct ResolutionSlider: View {
 
     var body: some View {
         if modes.count > 1 {
-            VStack(spacing: 6) {
+            VStack(spacing: 4) {
                 HStack {
                     Label("分辨率", systemImage: "arrow.up.left.and.arrow.down.right").font(.callout)
                     Spacer()
@@ -108,8 +125,15 @@ struct ResolutionSlider: View {
                 }
             }
             .onAppear { index = Double(currentIndex) }
-            .onChange(of: info.current?.id) { _, _ in if !editing { index = Double(currentIndex) } }
-            .onChange(of: modes.count) { _, _ in if !editing { index = Double(currentIndex) } }
+            .onChange(of: info.subtitle) { _, _ in if !editing { index = Double(currentIndex) } }
+            .onChange(of: modes.map(\.id)) { _, _ in if !editing { index = Double(currentIndex) } }
+            .disabled(!manager.changingHiDPI.isEmpty)
+        } else if let mode = modes.first, info.hiDPIMode == .native {
+            ControlRow(title: "分辨率", symbol: "arrow.up.left.and.arrow.down.right") {
+                Text("\(mode.label)（唯一档位）")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }
@@ -141,7 +165,7 @@ struct BrightnessSlider: View {
         let binding = Binding<Double>(
             get: { manager.brightness[info.uuid] ?? 1 },
             set: { manager.setBrightness($0, for: info, persist: false) })
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Image(systemName: "sun.min").foregroundStyle(.secondary)
             Slider(value: binding, in: 0.2...1) { editing in
                 if !editing { manager.saveBrightness() }
@@ -152,15 +176,33 @@ struct BrightnessSlider: View {
     }
 }
 
-struct HiDPIToggle: View {
+struct HiDPIModePicker: View {
     @EnvironmentObject var manager: DisplayManager
     let info: DisplayInfo
 
     var body: some View {
-        Toggle("HiDPI", isOn: Binding(
-            get: { info.hiDPIActive },
-            set: { $0 ? manager.enableHiDPI(info) : manager.disableHiDPI(info) }))
-            .toggleStyle(.switch)
+        if !info.isBuiltin || info.usesVirtualHiDPI {
+            ControlRow(title: "缩放模式", symbol: "sparkles") {
+                if manager.changingHiDPI.contains(info.uuid) {
+                    Text("切换中…").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Picker("缩放模式", selection: Binding(
+                        get: { info.hiDPIMode },
+                        set: { manager.setHiDPIMode($0, for: info) })) {
+                        ForEach(HiDPIMode.allCases) { mode in
+                            if !info.isBuiltin || mode != .native {
+                                Text(mode.label).tag(mode)
+                            }
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .fixedSize()
+                    .disabled(!manager.changingHiDPI.isEmpty)
+                }
+            }
+            .help("原生 HiDPI 使用实体屏的系统档位。镜像 HiDPI 提供更多档位，并增加一块虚拟屏。")
+        }
     }
 }
 
@@ -179,6 +221,7 @@ struct RefreshRatePicker: View {
                 .labelsHidden()
                 .pickerStyle(.menu)
                 .fixedSize()
+                .disabled(manager.changingHiDPI.contains(info.uuid))
             }
         }
     }
@@ -189,21 +232,19 @@ struct RemoteModePicker: View {
     let info: DisplayInfo
 
     var body: some View {
-        ControlRow(title: "远控模式", symbol: "laptopcomputer.and.arrow.down") {
-            // Remote mode reshapes the virtual display, so it only applies while HiDPI is on.
-            // When off, show the saved choice (used the next time HiDPI is turned on).
-            Picker("", selection: Binding(
-                get: { info.hiDPIActive ? info.aspect : (manager.profiles[info.uuid]?.aspect ?? .panel) },
-                set: { if info.hiDPIActive { manager.setAspect($0, for: info) } })) {
-                ForEach(AspectPreset.allCases) { Text($0.label).tag($0) }
+        if info.usesVirtualHiDPI {
+            ControlRow(title: "远控模式", symbol: "laptopcomputer.and.arrow.down") {
+                Picker("远控模式", selection: Binding(
+                    get: { info.aspect },
+                    set: { manager.setAspect($0, for: info) })) {
+                    ForEach(AspectPreset.allCases) { Text($0.label).tag($0) }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .fixedSize()
+                .disabled(manager.changingHiDPI.contains(info.uuid))
             }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .fixedSize()
-            .disabled(!info.hiDPIActive)
+            .help("让显示比例与远控设备的屏幕一致。")
         }
-        .help(info.hiDPIActive
-              ? "让显示比例与你远控它的那台 Mac 一致，远控画面铺满窗口、没有黑边。"
-              : "远控模式需要先开启 HiDPI。")
     }
 }

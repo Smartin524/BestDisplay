@@ -32,7 +32,7 @@ struct BestDisplayApp: App {
 
         Window("Best Display", id: "main") {
             MainWindow().environmentObject(manager)
-                .frame(minWidth: 760, minHeight: 520)
+                .frame(minWidth: 700, minHeight: 480)
         }
     }
 }

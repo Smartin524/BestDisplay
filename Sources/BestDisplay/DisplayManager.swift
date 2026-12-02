@@ -32,6 +32,7 @@ final class DisplayManager: ObservableObject {
     @Published private(set) var displays: [DisplayInfo] = []
     @Published private(set) var profiles: [String: HiDPIProfile] = [:]
     @Published private(set) var brightness: [String: Double] = [:]
+    @Published private(set) var changingHiDPI: Set<String> = []
     /// Transient warning shown in the menu; clears itself after a few seconds.
     @Published var message: String? {
         didSet {
@@ -52,6 +53,7 @@ final class DisplayManager: ObservableObject {
     private let autoAllowed = !CommandLine.arguments.contains { $0.hasPrefix("--selftest") || $0 == "--probe" }
 
     private var virtuals: [String: CGVirtualDisplay] = [:]   // physical uuid -> virtual display
+    private var retiringVirtualIDs: Set<CGDirectDisplayID> = []
     private var nameCache: [CGDirectDisplayID: String] = [:]
     private var nativeCache: [String: (Int, Int)] = [:]
     private var rateCache: [String: [Double]] = [:]
@@ -140,7 +142,9 @@ final class DisplayManager: ObservableObject {
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         var n: UInt32 = 0
         CGGetOnlineDisplayList(16, &ids, &n)
-        let hidden = virtualIDs
+        let onlineIDs = ids.prefix(Int(n))
+        retiringVirtualIDs.formIntersection(onlineIDs)
+        let hidden = virtualIDs.union(retiringVirtualIDs)
         let screens = NSScreen.screens
         for s in screens {
             if let num = s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
@@ -148,7 +152,7 @@ final class DisplayManager: ObservableObject {
             }
         }
 
-        let physicalIDs = ids.prefix(Int(n)).filter { !hidden.contains($0) }
+        let physicalIDs = onlineIDs.filter { !hidden.contains($0) }
         let onlineUUIDs = Set(physicalIDs.map { Self.uuid(of: $0) })
         dropVirtuals(notIn: onlineUUIDs)
 
@@ -156,7 +160,7 @@ final class DisplayManager: ObservableObject {
         for id in physicalIDs {
             let uuid = Self.uuid(of: id)
             let all = cachedModes(of: id)
-            if nativeCache[uuid] == nil, let best = Self.nativeMode(in: all) {
+            if CGDisplayIsInMirrorSet(id) == 0, let best = Self.nativeMode(in: all) {
                 nativeCache[uuid] = (best.pixelWidth, best.pixelHeight)
             }
             let nw = nativeCache[uuid]?.0 ?? 0
@@ -176,12 +180,12 @@ final class DisplayManager: ObservableObject {
                 id: id, uuid: uuid,
                 name: nameCache[id] ?? (CGDisplayIsBuiltin(id) != 0 ? "内置显示器" : "显示器 \(id)"),
                 isBuiltin: CGDisplayIsBuiltin(id) != 0,
-                isMain: CGDisplayIsMain(id) != 0,
+                isMain: Self.desktopDisplay(for: id) == CGMainDisplayID(),
                 nativeWidth: native.0, nativeHeight: native.1,
-                controlID: controlID, hiDPIActive: active, current: current,
+                controlID: controlID, current: current,
                 sliderModes: Self.sliderModes(controlModes, current: current,
                                               aspect: preset.ratio ?? Double(native.0) / Double(native.1),
-                                              minWidth: active ? 0 : Int(Double(native.0) * 0.4)),
+                                              minWidth: CGDisplayIsBuiltin(id) != 0 && !active ? Int(Double(native.0) * 0.4) : 0),
                 allModes: controlModes.filter { $0.cg.isUsableForDesktopGUI() }
                     .sorted { ($0.width, $0.height, $0.refresh) < ($1.width, $1.height, $1.refresh) },
                 refreshRates: Set(controlModes.filter { $0.width == current?.width && $0.height == current?.height
@@ -189,8 +193,10 @@ final class DisplayManager: ObservableObject {
                     .map { $0.refresh.rounded() }).sorted(),
                 aspect: preset))
         }
+        // Quartz lists the current main display first. Keep the app's list independent of that order.
+        result.sort { ($0.isBuiltin ? 0 : 1, $0.uuid) < ($1.isBuiltin ? 0 : 1, $1.uuid) }
         let sig = result.map { d in
-            "\(d.id)|\(d.name)|\(d.current?.id ?? -1)|\(d.current?.refresh ?? 0)|\(d.hiDPIActive)|\(d.controlID)|\(d.isMain)|\(d.sliderModes.count)|\(d.aspect.rawValue)"
+            "\(d.id)|\(d.name)|\(d.subtitle)|\(d.controlID)|\(d.isMain)|\(d.sliderModes.map(\.id))|\(d.aspect.rawValue)"
         }.joined(separator: ";")
         if sig != lastSignature {
             lastSignature = sig
@@ -245,12 +251,12 @@ final class DisplayManager: ObservableObject {
     // MARK: - Default HiDPI
 
     private func shouldAutoEnable(_ d: DisplayInfo) -> Bool {
-        guard autoAllowed, !d.isBuiltin, !d.hiDPIActive, virtuals[d.uuid] == nil else { return false }
+        guard autoAllowed, !d.isBuiltin, !d.usesVirtualHiDPI, virtuals[d.uuid] == nil else { return false }
         if let p = profiles[d.uuid] {
             if !p.enabled { return false }        // the user turned it off
             return true                           // it was on last time
         }
-        guard autoHiDPI else { return false }
+        guard autoHiDPI, !d.hiDPIActive else { return false }
         // Panels that already offer large Retina modes of their own don't need it.
         let hasOwnRetina = d.allModes.contains { $0.isHiDPI && $0.width * 10 >= d.nativeWidth * 6 }
         return !hasOwnRetina && d.nativeWidth > 0
@@ -260,20 +266,87 @@ final class DisplayManager: ObservableObject {
         for d in list where !handledUUIDs.contains(d.uuid) {
             handledUUIDs.insert(d.uuid)
             if shouldAutoEnable(d) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.enableHiDPI(d) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    guard let self, let current = self.displays.first(where: { $0.uuid == d.uuid }),
+                          !self.changingHiDPI.contains(d.uuid), self.shouldAutoEnable(current) else { return }
+                    self.enableHiDPI(current)
+                }
             }
         }
+    }
+
+    // MARK: - Display arrangement
+
+    /// Move the source of a mirror group as a unit. Moving the mirrored panel detaches it.
+    private static func desktopDisplay(for id: CGDirectDisplayID) -> CGDirectDisplayID {
+        let source = CGDisplayMirrorsDisplay(id)
+        return source == kCGNullDirectDisplay ? id : source
+    }
+
+    func setMainDisplay(_ display: DisplayInfo) {
+        guard changingHiDPI.isEmpty else { return }
+        guard CGDisplayIsOnline(display.id) != 0, Self.uuid(of: display.id) == display.uuid else {
+            reload()
+            message = "显示器已断开。"
+            return
+        }
+        let target = Self.desktopDisplay(for: display.id)
+        guard target != CGMainDisplayID() else { return }
+
+        let result = Self.moveDesktopOrigin(to: target)
+        reload()
+        if result != .success {
+            message = "无法设为主显示器（错误 \(result.rawValue)）。"
+        } else if CGMainDisplayID() != target {
+            message = "macOS 未切换主显示器。"
+        }
+    }
+
+    private static func moveDesktopOrigin(to target: CGDirectDisplayID) -> CGError {
+        var count: UInt32 = 0
+        var result = CGGetActiveDisplayList(0, nil, &count)
+        guard result == .success else { return result }
+        var active = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        result = CGGetActiveDisplayList(count, &active, &count)
+        guard result == .success else { return result }
+        let desktops = active.prefix(Int(count)).filter { desktopDisplay(for: $0) == $0 }
+        guard desktops.contains(target) else { return .invalidOperation }
+
+        var configuration: CGDisplayConfigRef?
+        result = CGBeginDisplayConfiguration(&configuration)
+        guard result == .success, let configuration else { return result == .success ? .failure : result }
+
+        // Translate every desktop by the same offset to preserve their relative arrangement.
+        let offset = CGDisplayBounds(target).origin
+        for id in desktops {
+            let origin = CGDisplayBounds(id).origin
+            result = CGConfigureDisplayOrigin(configuration, id, Int32(origin.x - offset.x), Int32(origin.y - offset.y))
+            if result != .success {
+                CGCancelDisplayConfiguration(configuration)
+                return result
+            }
+        }
+        // Virtual displays disappear when the app exits. Keep those layouts in the current session.
+        let scope: CGConfigureOption = desktops.allSatisfy { CGDisplayIsInMirrorSet($0) == 0 } ? .permanently : .forSession
+        return CGCompleteDisplayConfiguration(configuration, scope)
     }
 
     // MARK: - Resolution
 
     func setMode(_ mode: DisplayMode, on display: DisplayInfo) {
-        configure { cfg in
-            CGConfigureDisplayWithDisplayMode(cfg, display.controlID, mode.cg, nil)
+        guard changingHiDPI.isEmpty else { return }
+        let layout = desktopLayout()
+        guard applyMode(mode, to: display.controlID) else {
+            message = "无法切换显示模式。"
+            return
         }
-        if display.hiDPIActive, var p = profiles[display.uuid] {
-            p.uiWidth = mode.width; p.uiHeight = mode.height; p.refresh = mode.refresh
-            profiles[display.uuid] = p; saveProfiles()
+        restoreDesktopLayout(layout, excludingModesOf: [display.id])
+        if display.usesVirtualHiDPI || (!display.isBuiltin && mode.isHiDPI) {
+            saveHiDPI(mode, for: display, aspect: display.aspect, mirrored: display.usesVirtualHiDPI)
+        } else if !display.isBuiltin, var profile = profiles[display.uuid] {
+            profile.enabled = false
+            profiles[display.uuid] = profile
+            saveProfiles()
         }
         refreshSoon(); refreshBurst()
     }
@@ -285,23 +358,170 @@ final class DisplayManager: ObservableObject {
         setMode(m, on: display)
     }
 
+    private func applyMode(_ mode: DisplayMode, to id: CGDirectDisplayID) -> Bool {
+        if CGDisplayCopyDisplayMode(id)?.ioDisplayModeID == mode.id { return true }
+        var configuration: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&configuration) == .success, let configuration else { return false }
+        guard CGConfigureDisplayWithDisplayMode(configuration, id, mode.cg, nil) == .success else {
+            CGCancelDisplayConfiguration(configuration)
+            return false
+        }
+        return CGCompleteDisplayConfiguration(configuration, .forSession) == .success
+    }
+
     private func configure(_ body: (CGDisplayConfigRef) -> Void) {
         var cfg: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&cfg) == .success, let c = cfg else { print("begin config failed"); return }
         body(c)
         let r = CGCompleteDisplayConfiguration(c, .forSession)
-        if r != .success { print("complete config failed:", r.rawValue); CGCancelDisplayConfiguration(c) }
+        if r != .success { print("complete config failed:", r.rawValue) }
     }
 
-    // MARK: - HiDPI (virtual display + mirroring)
+    // MARK: - HiDPI
 
-    func enableHiDPI(_ info: DisplayInfo, ui: (Int, Int)? = nil, aspect: AspectPreset? = nil) {
+    private func saveHiDPI(_ mode: DisplayMode, for display: DisplayInfo, aspect: AspectPreset, mirrored: Bool) {
+        let saved = profiles[display.uuid]
+        let size = HiDPIProfile.Size(width: mode.width, height: mode.height)
+        profiles[display.uuid] = HiDPIProfile(displayUUID: display.uuid, displayName: display.name,
+                                             enabled: true, uiWidth: mode.width, uiHeight: mode.height,
+                                             refresh: mode.refresh, aspect: aspect,
+                                             prefersMirror: mirrored ? saved?.prefersMirror : nil,
+                                             nativeSize: mirrored ? saved?.nativeSize : size,
+                                             mirrorSize: mirrored && aspect == .panel ? size : saved?.mirrorSize)
+        saveProfiles()
+    }
+
+    private func closestMode(_ modes: [DisplayMode], size: (Int, Int), refresh: Double) -> DisplayMode? {
+        modes.min {
+            (abs($0.width - size.0) + abs($0.height - size.1), abs($0.refresh - refresh)) <
+            (abs($1.width - size.0) + abs($1.height - size.1), abs($1.refresh - refresh))
+        }
+    }
+
+    private func nativeHiDPIModes(for display: DisplayInfo) -> [DisplayMode] {
+        let aspect = Double(display.nativeWidth) / Double(display.nativeHeight)
+        return Self.modes(of: display.id).filter {
+            $0.isHiDPI && $0.cg.isUsableForDesktopGUI()
+                && abs(Double($0.width) / Double($0.height) - aspect) < 0.02
+        }
+    }
+
+    private func enableNativeHiDPI(_ info: DisplayInfo, size: (Int, Int), refresh: Double, requireExactSize: Bool) -> Bool {
+        guard !info.isBuiltin else { return false }
+        let ownsMirror = virtuals[info.uuid] != nil
+        guard ownsMirror || CGDisplayIsInMirrorSet(info.id) == 0 else { return false }
+        let layout = desktopLayout()
+        if ownsMirror {
+            guard !nativeHiDPIModes(for: info).isEmpty else { return false }
+            teardown(uuid: info.uuid, physical: info.id)
+        }
+        // Read fresh mode IDs after unmirroring.
+        let modes = nativeHiDPIModes(for: info).filter { !requireExactSize || ($0.width, $0.height) == size }
+        guard let mode = closestMode(modes, size: size, refresh: refresh),
+              applyMode(mode, to: info.id) else { return false }
+        saveHiDPI(mode, for: info, aspect: .panel, mirrored: false)
+        restoreDesktopLayout(layout, excludingModesOf: [info.id])
+        reload()
+        refreshBurst()
+        return true
+    }
+
+    func setHiDPIMode(_ mode: HiDPIMode, for info: DisplayInfo) {
+        guard mode != info.hiDPIMode, !changingHiDPI.contains(info.uuid) else { return }
+        let saved = profiles[info.uuid]
+        switch mode {
+        case .off:
+            disableHiDPI(info)
+        case .mirrored:
+            let size = saved?.mirrorSize?.dimensions
+                ?? HiDPIPresets.defaultSize(nativeWidth: info.nativeWidth, nativeHeight: info.nativeHeight)
+            enableHiDPI(info, ui: size, aspect: .panel, preferMirror: true)
+        case .native:
+            let size = saved?.nativeSize?.dimensions ?? (info.nativeWidth, info.nativeHeight)
+            let layout = desktopLayout()
+            if !enableNativeHiDPI(info, size: size, refresh: info.current?.refresh ?? 60, requireExactSize: false) {
+                if info.usesVirtualHiDPI, virtuals[info.uuid] == nil {
+                    restoreDesktopLayout(layout, excludingModesOf: [info.id])
+                    enableHiDPI(info, ui: info.current.map { ($0.width, $0.height) }, aspect: info.aspect, preferMirror: true)
+                }
+                message = "macOS 没有提供可用的原生 HiDPI 档位。"
+            }
+        }
+    }
+
+    private struct DesktopState {
+        var source: CGDirectDisplayID
+        var bounds: CGRect
+        var mode: DisplayMode?
+    }
+
+    private typealias DesktopLayout = [CGDirectDisplayID: DesktopState]
+
+    private func desktopLayout() -> DesktopLayout {
+        Dictionary(uniqueKeysWithValues: displays.filter { CGDisplayIsOnline($0.id) != 0 }.map {
+            let source = Self.desktopDisplay(for: $0.id)
+            let mode = CGDisplayCopyDisplayMode(source).map { DisplayMode(cg: $0) }
+            return ($0.id, DesktopState(source: source, bounds: CGDisplayBounds(source), mode: mode))
+        })
+    }
+
+    private func restoreDesktopLayout(_ layout: DesktopLayout, excludingModesOf changing: Set<CGDirectDisplayID>) {
+        let changedSources = Set(changing.map(Self.desktopDisplay(for:)))
+        var desktops: [CGDirectDisplayID: CGRect] = [:]
+        for (physical, state) in layout where CGDisplayIsOnline(physical) != 0 {
+            let source = Self.desktopDisplay(for: physical)
+            desktops[source] = state.bounds
+            // WindowServer can select a different mode on an unrelated display when a mirror is attached or removed.
+            if !changedSources.contains(source), !changing.contains(physical), source == state.source,
+               let previous = state.mode, CGDisplayCopyDisplayMode(source)?.ioDisplayModeID != previous.id,
+               let mode = Self.modes(of: source).first(where: { $0.id == previous.id }) {
+                _ = applyMode(mode, to: source)
+            }
+        }
+        var origins = desktops.mapValues(\.origin)
+        if desktops.count == 2, let main = desktops.first(where: { $0.value.origin == .zero }),
+           let other = desktops.first(where: { $0.key != main.key }) {
+            let mainSize = CGDisplayBounds(main.key).size
+            let otherSize = CGDisplayBounds(other.key).size
+            origins[other.key] = CGPoint(
+                x: Self.adjacentPosition(other.value.minX, length: other.value.width,
+                                         mainLength: main.value.width, newLength: otherSize.width, newMainLength: mainSize.width),
+                y: Self.adjacentPosition(other.value.minY, length: other.value.height,
+                                         mainLength: main.value.height, newLength: otherSize.height, newMainLength: mainSize.height)
+            )
+        }
+        guard origins.contains(where: { CGDisplayBounds($0.key).origin != $0.value }) else { return }
+        configure { config in
+            for (id, origin) in origins {
+                CGConfigureDisplayOrigin(config, id, Int32(origin.x), Int32(origin.y))
+            }
+        }
+    }
+
+    /// Preserve which edges touch when either display's logical size changes.
+    private static func adjacentPosition(_ origin: CGFloat, length: CGFloat, mainLength: CGFloat,
+                                         newLength: CGFloat, newMainLength: CGFloat) -> CGFloat {
+        if origin >= mainLength { return origin + newMainLength - mainLength }
+        if origin + length <= 0 { return origin + length - newLength }
+        return min(max(origin, 1 - newLength), newMainLength - 1)
+    }
+
+    func enableHiDPI(_ info: DisplayInfo, ui: (Int, Int)? = nil, aspect: AspectPreset? = nil, preferMirror: Bool? = nil) {
+        guard !changingHiDPI.contains(info.uuid), CGDisplayIsOnline(info.id) != 0, Self.uuid(of: info.id) == info.uuid else { return }
+        let layout = desktopLayout()
         let preset = aspect ?? profiles[info.uuid]?.aspect ?? .panel
         let presets = HiDPIPresets.sizes(nativeWidth: info.nativeWidth, nativeHeight: info.nativeHeight, aspect: preset.ratio)
-        let saved = profiles[info.uuid].map { ($0.uiWidth, $0.uiHeight) }
-            .flatMap { s in presets.contains(where: { $0 == s }) ? s : nil }
-        let target = ui ?? saved
-            ?? HiDPIPresets.defaultSize(nativeWidth: info.nativeWidth, nativeHeight: info.nativeHeight, aspect: preset.ratio)
+        let defaultSize = HiDPIPresets.defaultSize(nativeWidth: info.nativeWidth, nativeHeight: info.nativeHeight, aspect: preset.ratio)
+        let saved = profiles[info.uuid]
+        let requested = ui ?? saved.map { ($0.uiWidth, $0.uiHeight) } ?? defaultSize
+        let refresh = saved?.refresh ?? info.current?.refresh ?? 60
+        let prefersMirror = preferMirror ?? saved?.prefersMirror
+        if preset == .panel, prefersMirror != true,
+           enableNativeHiDPI(info, size: requested, refresh: refresh, requireExactSize: saved != nil && aspect == nil) { return }
+
+        let target = presets.min {
+            abs($0.0 - requested.0) + abs($0.1 - requested.1) < abs($1.0 - requested.0) + abs($1.1 - requested.1)
+        } ?? defaultSize
         teardown(uuid: info.uuid, physical: info.id)
 
         let sizes = presets
@@ -314,29 +534,41 @@ final class DisplayManager: ObservableObject {
             return
         }
         virtuals[info.uuid] = v
+        changingHiDPI.insert(info.uuid)
         profiles[info.uuid] = HiDPIProfile(displayUUID: info.uuid, displayName: info.name, enabled: true,
-                                           uiWidth: target.0, uiHeight: target.1, refresh: wantRate, aspect: preset)
+                                           uiWidth: target.0, uiHeight: target.1, refresh: wantRate, aspect: preset,
+                                           prefersMirror: prefersMirror, nativeSize: saved?.nativeSize,
+                                           mirrorSize: preset == .panel
+                                               ? .init(width: target.0, height: target.1) : saved?.mirrorSize)
         saveProfiles()
 
         // The virtual display needs a moment to come online before it can be configured.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
-            self?.finishEnable(uuid: info.uuid, physical: info.id, target: target, refresh: wantRate, attempt: 0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self, weak v] in
+            guard let v else { return }
+            self?.finishEnable(uuid: info.uuid, physical: info.id, virtual: v, target: target,
+                               refresh: wantRate, layout: layout, attempt: 0)
         }
     }
 
-    private func finishEnable(uuid: String, physical: CGDirectDisplayID, target: (Int, Int), refresh: Double, attempt: Int) {
-        guard let v = virtuals[uuid] else { print("finishEnable: no virtual"); return }
-        let vid = v.displayID
+    private func finishEnable(uuid: String, physical: CGDirectDisplayID, virtual: CGVirtualDisplay,
+                              target: (Int, Int), refresh: Double, layout: DesktopLayout, attempt: Int) {
+        guard virtuals[uuid] === virtual else { return }
+        let vid = virtual.displayID
         let modes = Self.modes(of: vid).filter { $0.isHiDPI }
         if ProcessInfo.processInfo.environment["BD_DEBUG"] != nil { print("attempt", attempt, "vid", vid, "online", CGDisplayIsOnline(vid), "allmodes", Self.modes(of: vid).count) }
         let sameSize = modes.filter { $0.width == target.0 && $0.height == target.1 }
         guard let mode = sameSize.min(by: { abs($0.refresh - refresh) < abs($1.refresh - refresh) })
                 ?? modes.max(by: { $0.width < $1.width }) else {
             if attempt < 10 {   // the virtual display needs a moment before its modes appear
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                    self?.finishEnable(uuid: uuid, physical: physical, target: target, refresh: refresh, attempt: attempt + 1)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self, weak virtual] in
+                    guard let virtual else { return }
+                    self?.finishEnable(uuid: uuid, physical: physical, virtual: virtual, target: target, refresh: refresh,
+                                       layout: layout, attempt: attempt + 1)
                 }
             } else {
+                changingHiDPI.remove(uuid)
+                teardown(uuid: uuid, physical: physical)
+                restoreDesktopLayout(layout, excludingModesOf: [physical])
                 message = "虚拟显示器没有提供 HiDPI 模式。"
             }
             return
@@ -357,6 +589,12 @@ final class DisplayManager: ObservableObject {
             CGConfigureDisplayWithDisplayMode(cfg, vid, mode.cg, nil)
             CGConfigureDisplayMirrorOfDisplay(cfg, physical, vid)
         }
+        changingHiDPI.remove(uuid)
+        if CGDisplayMirrorsDisplay(physical) != vid {
+            teardown(uuid: uuid, physical: physical)
+            message = "无法开启镜像 HiDPI。"
+        }
+        restoreDesktopLayout(layout, excludingModesOf: [physical])
         if ProcessInfo.processInfo.environment["BD_DEBUG"] != nil {
             print("mirrors now:", CGDisplayMirrorsDisplay(physical), "vid", vid)
         }
@@ -365,20 +603,65 @@ final class DisplayManager: ObservableObject {
 
     /// Remote mode: reshape the virtual display to the controlling Mac's screen ratio.
     func setAspect(_ preset: AspectPreset, for info: DisplayInfo) {
+        guard info.usesVirtualHiDPI else { return }
+        if preset == .panel {
+            let size = profiles[info.uuid]?.mirrorSize?.dimensions
+            enableHiDPI(info, ui: size, aspect: .panel, preferMirror: true)
+            return
+        }
         let list = HiDPIPresets.sizes(nativeWidth: info.nativeWidth, nativeHeight: info.nativeHeight, aspect: preset.ratio)
         let curH = info.hiDPIActive ? info.current?.height : nil
         let ui = curH.flatMap { h in list.min { abs($0.1 - h) < abs($1.1 - h) } }
-        enableHiDPI(info, ui: ui, aspect: preset)
+        enableHiDPI(info, ui: ui, aspect: preset, preferMirror: true)
     }
 
     func disableHiDPI(_ info: DisplayInfo) {
+        guard !changingHiDPI.contains(info.uuid) else { return }
+        let layout = desktopLayout()
         teardown(uuid: info.uuid, physical: info.id)
+
+        if info.usesVirtualHiDPI {
+            restoreDesktopLayout(layout, excludingModesOf: [info.id])
+            changingHiDPI.insert(info.uuid)
+            // After unmirroring, macOS can restore the panel's previous native mode asynchronously.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self else { return }
+                if self.profiles[info.uuid]?.enabled == false {
+                    _ = self.disableNativeHiDPI(info)
+                    self.restoreDesktopLayout(layout, excludingModesOf: [info.id])
+                    self.reload()
+                }
+                self.changingHiDPI.remove(info.uuid)
+            }
+        } else {
+            guard disableNativeHiDPI(info) else { return }
+            if !info.isBuiltin, profiles[info.uuid] == nil, let current = info.current, current.isHiDPI {
+                saveHiDPI(current, for: info, aspect: .panel, mirrored: false)
+            }
+            restoreDesktopLayout(layout, excludingModesOf: [info.id])
+        }
         if var p = profiles[info.uuid] { p.enabled = false; profiles[info.uuid] = p; saveProfiles() }
         refreshSoon(); refreshBurst()
     }
 
+    private func disableNativeHiDPI(_ info: DisplayInfo) -> Bool {
+        guard !info.isBuiltin, CGDisplayIsOnline(info.id) != 0, Self.uuid(of: info.id) == info.uuid,
+              let current = CGDisplayCopyDisplayMode(info.id).map({ DisplayMode(cg: $0) }), current.isHiDPI
+        else { return true }
+        let modes = Self.modes(of: info.id).filter { !$0.isHiDPI && $0.cg.isUsableForDesktopGUI() }
+        guard CGDisplayIsInMirrorSet(info.id) == 0,
+              let mode = closestMode(modes, size: (info.nativeWidth, info.nativeHeight), refresh: current.refresh),
+              applyMode(mode, to: info.id) else {
+            message = "无法关闭原生 HiDPI。"
+            return false
+        }
+        return true
+    }
+
     private func teardown(uuid: String, physical: CGDirectDisplayID) {
-        guard virtuals[uuid] != nil else { return }
+        guard let virtual = virtuals[uuid] else { return }
+        // Quartz can list the virtual display briefly after its owner releases it.
+        retiringVirtualIDs.insert(virtual.displayID)
         configure { cfg in CGConfigureDisplayMirrorOfDisplay(cfg, physical, kCGNullDirectDisplay) }
         virtuals[uuid] = nil   // releasing the object removes the virtual display
         invalidate()           // its display ID may be reused by the next virtual display
@@ -388,7 +671,9 @@ final class DisplayManager: ObservableObject {
     /// invisible screen is left behind, and forget that we handled it so `autoCheck` sets HiDPI up
     /// again from the saved profile when it comes back.
     private func dropVirtuals(notIn online: Set<String>) {
-        for uuid in virtuals.keys where !online.contains(uuid) {
+        for (uuid, virtual) in virtuals where !online.contains(uuid) {
+            changingHiDPI.remove(uuid)
+            retiringVirtualIDs.insert(virtual.displayID)
             virtuals[uuid] = nil   // the physical side is gone, so there is no mirror to undo
             invalidate()
         }
@@ -412,23 +697,24 @@ final class DisplayManager: ObservableObject {
         invalidate()
         refresh()
         for d in displays where !d.isBuiltin {
-            guard let p = profiles[d.uuid], p.enabled else { continue }
+            guard let p = profiles[d.uuid], p.enabled, !changingHiDPI.contains(d.uuid) else { continue }
             let target = (p.uiWidth, p.uiHeight)
             let rate = p.refresh ?? d.current?.refresh ?? 60
-            if virtuals[d.uuid] == nil {
+            if let virtual = virtuals[d.uuid], !d.usesVirtualHiDPI {
+                debug("reconcile \(d.name): mirror lost, re-mirroring")
+                changingHiDPI.insert(d.uuid)
+                finishEnable(uuid: d.uuid, physical: d.id, virtual: virtual, target: target, refresh: rate,
+                             layout: desktopLayout(), attempt: 0)
+            } else if !d.usesVirtualHiDPI {
                 // A display that went offline during sleep is set up again by `autoCheck` when it
                 // returns; recreating it here as well would race with that.
                 continue
-            } else if !d.hiDPIActive {
-                debug("reconcile \(d.name): mirror lost, re-mirroring")
-                finishEnable(uuid: d.uuid, physical: d.id, target: target, refresh: rate, attempt: 0)
             } else if let c = d.current,
                       (c.width, c.height) != target || c.refresh.rounded() != rate.rounded() {
                 guard let m = Self.modes(of: d.controlID).filter({ $0.isHiDPI && $0.width == target.0 && $0.height == target.1 })
                     .min(by: { abs($0.refresh - rate) < abs($1.refresh - rate) }) else { continue }
                 debug("reconcile \(d.name): mode \(c.label)@\(Int(c.refresh)) -> \(m.label)@\(Int(m.refresh))")
-                configure { cfg in CGConfigureDisplayWithDisplayMode(cfg, d.controlID, m.cg, nil) }
-                refreshSoon(); refreshBurst()
+                setMode(m, on: d)
             }
         }
     }
@@ -442,10 +728,13 @@ final class DisplayManager: ObservableObject {
 
     /// Called on quit: leave the user with their real displays, un-mirrored and un-dimmed.
     func shutdown() {
+        let layout = desktopLayout()
+        let mirrored = Set(displays.filter { virtuals[$0.uuid] != nil }.map(\.id))
         for d in displays where virtuals[d.uuid] != nil {
             configure { cfg in CGConfigureDisplayMirrorOfDisplay(cfg, d.id, kCGNullDirectDisplay) }
         }
         virtuals.removeAll()
+        restoreDesktopLayout(layout, excludingModesOf: mirrored)
         CGDisplayRestoreColorSyncSettings()
     }
 

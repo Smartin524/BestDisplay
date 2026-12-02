@@ -39,6 +39,20 @@ enum AspectPreset: String, CaseIterable, Identifiable, Codable {
     }
 }
 
+enum HiDPIMode: String, CaseIterable, Identifiable {
+    case off, native, mirrored
+
+    var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .off: "关闭 HiDPI"
+        case .native: "原生 HiDPI"
+        case .mirrored: "镜像 HiDPI"
+        }
+    }
+}
+
 struct DisplayInfo: Identifiable {
     let id: CGDirectDisplayID
     var uuid: String
@@ -50,7 +64,12 @@ struct DisplayInfo: Identifiable {
     var nativeHeight: Int
     /// The display that actually owns the framebuffer (our virtual display when HiDPI is on).
     var controlID: CGDirectDisplayID
-    var hiDPIActive: Bool
+    var usesVirtualHiDPI: Bool { controlID != id }
+    var hiDPIActive: Bool { usesVirtualHiDPI || (!isBuiltin && current?.isHiDPI == true) }
+    var hiDPIMode: HiDPIMode {
+        if usesVirtualHiDPI { return .mirrored }
+        return hiDPIActive ? .native : .off
+    }
     var current: DisplayMode?
     /// Modes shown in the resolution slider, ascending by size.
     var sliderModes: [DisplayMode]
@@ -62,7 +81,8 @@ struct DisplayInfo: Identifiable {
     var subtitle: String {
         guard let c = current else { return "—" }
         var s = c.label
-        if c.isHiDPI { s += " · HiDPI" }
+        if usesVirtualHiDPI { s += " · 镜像 HiDPI" }
+        else if c.isHiDPI { s += isBuiltin ? " · HiDPI" : " · 原生 HiDPI" }
         if c.refresh > 0 { s += " · \(Int(c.refresh.rounded())) Hz" }
         return s
     }
@@ -77,6 +97,16 @@ struct HiDPIProfile: Codable, Equatable {
     var uiHeight: Int
     var refresh: Double? = nil
     var aspect: AspectPreset? = nil
+    var prefersMirror: Bool? = nil
+    var nativeSize: Size? = nil
+    var mirrorSize: Size? = nil
+
+    struct Size: Codable, Equatable {
+        var width: Int
+        var height: Int
+
+        var dimensions: (Int, Int) { (width, height) }
+    }
 }
 
 enum HiDPIPresets {

@@ -10,17 +10,16 @@ struct MainWindow: View {
             List(selection: $selection) {
                 Section("显示器") {
                     ForEach(manager.displays) { d in
-                        HStack(spacing: 10) {
+                        HStack(spacing: 7) {
                             Image(systemName: d.isBuiltin ? "laptopcomputer" : "display")
                                 .font(.title3)
                                 .foregroundStyle(d.hiDPIActive ? Color.accentColor : Color.secondary)
-                                .frame(width: 26)
+                                .frame(width: 22)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(d.name)
                                 Text(d.subtitle).font(.caption).foregroundStyle(.secondary)
                             }
                         }
-                        .padding(.vertical, 2)
                         .tag(d.uuid)
                     }
                 }
@@ -28,7 +27,7 @@ struct MainWindow: View {
                     Label("关于", systemImage: "info.circle").tag("about")
                 }
             }
-            .navigationSplitViewColumnWidth(min: 210, ideal: 240)
+            .navigationSplitViewColumnWidth(min: 192, ideal: 216)
         } detail: {
             Group {
                 if selection == "about" {
@@ -55,28 +54,31 @@ struct DisplayDetail: View {
     let info: DisplayInfo
     @State private var showAll = false
 
-    private var presets: [(Int, Int)] {
-        // Same list `enableHiDPI` will offer, including a saved remote-mode aspect.
-        HiDPIPresets.sizes(nativeWidth: info.nativeWidth, nativeHeight: info.nativeHeight,
-                           aspect: manager.profiles[info.uuid]?.aspect?.ratio)
-    }
-
     var body: some View {
         ScrollView {
-            GlassEffectContainer(spacing: 16) {
-                VStack(spacing: 16) {
+            GlassEffectContainer(spacing: 10) {
+                VStack(spacing: 10) {
                     hero
+                    if let message = manager.message {
+                        Label(message, systemImage: "exclamationmark.triangle.fill")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     hiDPICard
                     refreshCard
                     GlassCard(title: "亮度", symbol: "sun.max") {
-                        BrightnessSlider(info: info)
-                        Button("重置") { manager.resetBrightness(for: info) }
-                            .buttonStyle(.glass)
+                        HStack(spacing: 8) {
+                            BrightnessSlider(info: info)
+                            Button("重置") { manager.resetBrightness(for: info) }
+                                .buttonStyle(.glass)
+                                .fixedSize()
+                        }
                     }
                     modesCard
                     infoCard
                 }
-                .padding(22)
+                .padding(14)
             }
         }
         .scrollContentBackground(.hidden)
@@ -85,12 +87,14 @@ struct DisplayDetail: View {
     // MARK: Sections
 
     private var hero: some View {
-        HStack(spacing: 16) {
-            DisplayIcon(info: info, size: 60)
-            VStack(alignment: .leading, spacing: 6) {
+        HStack(spacing: 10) {
+            DisplayIcon(info: info, size: 48)
+            VStack(alignment: .leading, spacing: 4) {
                 Text(info.name).font(.title2.weight(.semibold))
                 HStack(spacing: 6) {
-                    if info.hiDPIActive { GlassChip(text: "HiDPI", tint: .accentColor) }
+                    if info.hiDPIActive {
+                        GlassChip(text: info.usesVirtualHiDPI ? "镜像 HiDPI" : "原生 HiDPI", tint: .accentColor)
+                    }
                     if let c = info.current {
                         GlassChip(text: c.label)
                         if c.refresh > 0 { GlassChip(text: "\(Int(c.refresh.rounded())) Hz") }
@@ -98,36 +102,30 @@ struct DisplayDetail: View {
                 }
             }
             Spacer()
+            MainDisplayControl(info: info)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(18)
-        .glassEffect(.regular, in: .rect(cornerRadius: 26))
+        .padding(12)
+        .glassEffect(.regular, in: .rect(cornerRadius: 20))
     }
 
     private var hiDPICard: some View {
         GlassCard(title: "HiDPI 清晰缩放", symbol: "sparkles") {
-            HStack {
-                Text("开启 HiDPI").font(.callout)
-                Spacer()
-                HiDPIToggle(info: info).labelsHidden()
+            if info.isBuiltin && !info.usesVirtualHiDPI {
+                ResolutionSlider(info: info)
+            } else {
+                HiDPIModePicker(info: info)
+                Text("原生 HiDPI 使用 macOS 提供的档位。镜像 HiDPI 提供更多档位。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            Text("通过虚拟显示器以 2 倍渲染桌面，再缩小到面板上，任何尺寸下文字都保持清晰。")
-                .font(.caption).foregroundStyle(.secondary)
             if info.hiDPIActive {
                 ResolutionSlider(info: info)
                 Divider()
-                LabeledContent("渲染尺寸") {
-                    if let c = info.current { Text("\(c.pixelWidth) × \(c.pixelHeight)").monospacedDigit() }
-                }
-                LabeledContent("面板") { Text("\(info.nativeWidth) × \(info.nativeHeight)").monospacedDigit() }
-            } else {
-                Text("开启后可选的显示尺寸").font(.caption).foregroundStyle(.secondary)
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 8)], alignment: .leading, spacing: 8) {
-                    ForEach(presets.indices, id: \.self) { i in
-                        GlassChip(text: "\(presets[i].0)×\(presets[i].1)")
-                    }
-                }
             }
+            LabeledContent("渲染尺寸") {
+                if let c = info.current { Text("\(c.pixelWidth) × \(c.pixelHeight)").monospacedDigit() }
+            }
+            LabeledContent("面板") { Text("\(info.nativeWidth) × \(info.nativeHeight)").monospacedDigit() }
         }
     }
 
@@ -136,10 +134,12 @@ struct DisplayDetail: View {
             RefreshRatePicker(info: info)
             Text("开不开 HiDPI 都可使用。可选刷新率取决于当前分辨率。")
                 .font(.caption).foregroundStyle(.secondary)
-            Divider()
-            RemoteModePicker(info: info)
-            Text("需先开启 HiDPI。远控模式会把显示比例调成你远控它的那台 Mac（如 MacBook Air）的形状，远控画面没有黑边；实体显示器上则会出现黑边。")
-                .font(.caption).foregroundStyle(.secondary)
+            if info.usesVirtualHiDPI {
+                Divider()
+                RemoteModePicker(info: info)
+                Text("显示比例与远控设备匹配后，实体显示器可能出现黑边。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -147,7 +147,7 @@ struct DisplayDetail: View {
         GlassCard(title: "分辨率列表", symbol: "rectangle.grid.2x2") {
             Toggle("显示全部模式", isOn: $showAll)
             let list = showAll ? info.allModes : info.sliderModes
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 138), spacing: 8)], spacing: 8) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 6)], spacing: 6) {
                 ForEach(list) { m in modeButton(m) }
             }
         }
@@ -164,8 +164,10 @@ struct DisplayDetail: View {
         .frame(maxWidth: .infinity)
         if selected {
             Button { manager.setMode(m, on: info) } label: { label }.buttonStyle(.glassProminent)
+                .disabled(manager.changingHiDPI.contains(info.uuid))
         } else {
             Button { manager.setMode(m, on: info) } label: { label }.buttonStyle(.glass)
+                .disabled(manager.changingHiDPI.contains(info.uuid))
         }
     }
 
@@ -183,11 +185,11 @@ struct AboutView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 18) {
+            VStack(spacing: 12) {
                 Image(nsImage: NSApp.applicationIconImage)
-                    .resizable().frame(width: 112, height: 112)
-                    .padding(.top, 24)
-                Text("Best Display").font(.largeTitle.weight(.bold))
+                    .resizable().frame(width: 88, height: 88)
+                    .padding(.top, 12)
+                Text("Best Display").font(.title.weight(.bold))
                 Text("为任意显示器带来 HiDPI 清晰缩放").foregroundStyle(.secondary)
 
                 GlassCard {
@@ -206,11 +208,11 @@ struct AboutView: View {
                 }
                 .frame(maxWidth: 480)
 
-                Text("原理：创建虚拟显示器并镜像到你的面板。")
+                Text("支持实体屏原生 HiDPI 和虚拟屏镜像。")
                     .font(.caption).foregroundStyle(.tertiary)
             }
             .frame(maxWidth: .infinity)
-            .padding(22)
+            .padding(14)
         }
     }
 }
