@@ -79,6 +79,13 @@ final class DisplayManager: ObservableObject {
             }
         }, nil)
         refresh()
+        // Waking (system or display sleep) can drop the mirror or reset the virtual display's mode.
+        let ws = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            ws.addObserver(forName: name, object: nil, queue: .main) { _ in
+                DisplayManager.shared.scheduleReconcile()
+            }
+        }
         // Safety net: notifications can arrive before a mode change has settled.
         pollTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
             DisplayManager.shared.refresh()
@@ -386,6 +393,48 @@ final class DisplayManager: ObservableObject {
             invalidate()
         }
         handledUUIDs.formIntersection(online)
+    }
+
+    // MARK: - Wake recovery
+
+    /// Displays come back from sleep in stages, so check a few times as they settle.
+    func scheduleReconcile() {
+        invalidate()
+        for t in [1.5, 4.0, 8.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in self?.reconcile() }
+        }
+    }
+
+    /// Put every display with an enabled HiDPI profile back the way it was saved:
+    /// virtual display present, panel mirroring it, and the saved size and refresh rate.
+    func reconcile() {
+        guard autoAllowed else { return }
+        invalidate()
+        refresh()
+        for d in displays where !d.isBuiltin {
+            guard let p = profiles[d.uuid], p.enabled else { continue }
+            let target = (p.uiWidth, p.uiHeight)
+            let rate = p.refresh ?? d.current?.refresh ?? 60
+            if virtuals[d.uuid] == nil {
+                // A display that went offline during sleep is set up again by `autoCheck` when it
+                // returns; recreating it here as well would race with that.
+                continue
+            } else if !d.hiDPIActive {
+                debug("reconcile \(d.name): mirror lost, re-mirroring")
+                finishEnable(uuid: d.uuid, physical: d.id, target: target, refresh: rate, attempt: 0)
+            } else if let c = d.current,
+                      (c.width, c.height) != target || c.refresh.rounded() != rate.rounded() {
+                guard let m = Self.modes(of: d.controlID).filter({ $0.isHiDPI && $0.width == target.0 && $0.height == target.1 })
+                    .min(by: { abs($0.refresh - rate) < abs($1.refresh - rate) }) else { continue }
+                debug("reconcile \(d.name): mode \(c.label)@\(Int(c.refresh)) -> \(m.label)@\(Int(m.refresh))")
+                configure { cfg in CGConfigureDisplayWithDisplayMode(cfg, d.controlID, m.cg, nil) }
+                refreshSoon(); refreshBurst()
+            }
+        }
+    }
+
+    private func debug(_ s: String) {
+        if ProcessInfo.processInfo.environment["BD_DEBUG"] != nil { print(s) }
     }
 
     /// HiDPI setups are (re)created by `autoCheck` as displays appear, including ones that were on at last quit.
