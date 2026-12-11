@@ -65,13 +65,26 @@ final class DisplayManager: ObservableObject {
     private var lastSignature = ""
     private var pollTimer: Timer?
 
+    /// Arrangement remembered per set of connected displays (key: sorted physical UUIDs).
+    /// macOS keeps the arrangement on the virtual display, and only for the session, so after a
+    /// replug it falls back to its default side-by-side layout unless we put it back ourselves.
+    private var savedLayouts: [String: [String: SavedRect]] = [:]
+    private var lastOnlineSet: Set<String> = []
+    /// Set when the display set changes; the saved arrangement is restored once HiDPI has settled.
+    private var layoutPendingSince: Date?
+    /// Displays whose automatic HiDPI setup has been scheduled but not started yet.
+    private var scheduledEnables: Set<String> = []
+
     private let profilesKey = "BestDisplay.profiles"
+    private let layoutsKey = "BestDisplay.layouts"
     private let brightnessKey = "BestDisplay.brightness"
 
     private init() {
         if let data = UserDefaults.standard.data(forKey: profilesKey),
            let p = try? JSONDecoder().decode([String: HiDPIProfile].self, from: data) { profiles = p }
         if let b = UserDefaults.standard.dictionary(forKey: brightnessKey) as? [String: Double] { brightness = b }
+        if let data = UserDefaults.standard.data(forKey: layoutsKey),
+           let l = try? JSONDecoder().decode([String: [String: SavedRect]].self, from: data) { savedLayouts = l }
 
         CGDisplayRegisterReconfigurationCallback({ _, flags, _ in
             if flags.contains(.beginConfigurationFlag) { return }
@@ -208,6 +221,7 @@ final class DisplayManager: ObservableObject {
             for d in result { applyBrightness(uuid: d.uuid, id: d.id) }
         }
         autoCheck(result)
+        trackLayout(result)
     }
 
     /// Only HiDPI (sharp) modes at the panel's aspect ratio; 1x modes are hidden unless asked for.
@@ -266,7 +280,9 @@ final class DisplayManager: ObservableObject {
         for d in list where !handledUUIDs.contains(d.uuid) {
             handledUUIDs.insert(d.uuid)
             if shouldAutoEnable(d) {
+                scheduledEnables.insert(d.uuid)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    self?.scheduledEnables.remove(d.uuid)
                     guard let self, let current = self.displays.first(where: { $0.uuid == d.uuid }),
                           !self.changingHiDPI.contains(d.uuid), self.shouldAutoEnable(current) else { return }
                     self.enableHiDPI(current)
@@ -478,6 +494,12 @@ final class DisplayManager: ObservableObject {
                 _ = applyMode(mode, to: source)
             }
         }
+        applyArrangement(desktops)
+    }
+
+    /// Move each desktop (mirror-group source) to the given rect's origin. With two desktops the
+    /// touching edges are kept even if either one's logical size changed since `desktops` was taken.
+    private func applyArrangement(_ desktops: [CGDirectDisplayID: CGRect]) {
         var origins = desktops.mapValues(\.origin)
         if desktops.count == 2, let main = desktops.first(where: { $0.value.origin == .zero }),
            let other = desktops.first(where: { $0.key != main.key }) {
@@ -496,6 +518,62 @@ final class DisplayManager: ObservableObject {
                 CGConfigureDisplayOrigin(config, id, Int32(origin.x), Int32(origin.y))
             }
         }
+    }
+
+    // MARK: - Remembered arrangement
+
+    private func layoutKey(_ uuids: Set<String>) -> String { uuids.sorted().joined(separator: "|") }
+
+    /// Record the arrangement while things are stable; when displays are (re)connected, wait for
+    /// HiDPI to be set up again and then put the remembered arrangement back.
+    private func trackLayout(_ list: [DisplayInfo]) {
+        guard autoAllowed else { return }
+        let set = Set(list.map(\.uuid))
+        if set != lastOnlineSet {
+            lastOnlineSet = set
+            layoutPendingSince = set.count > 1 ? Date() : nil
+            return
+        }
+        guard set.count > 1 else { return }
+        let settled = changingHiDPI.isEmpty && scheduledEnables.isEmpty
+            && list.allSatisfy { virtuals[$0.uuid] == nil || $0.usesVirtualHiDPI }
+        let key = layoutKey(set)
+        if let since = layoutPendingSince {
+            let waited = Date().timeIntervalSince(since)
+            guard (settled && waited > 1.5) || waited > 15 else { return }
+            layoutPendingSince = nil
+            if let saved = savedLayouts[key] {
+                restoreSavedLayout(saved, list)
+                return   // record on a later pass, once the move has landed
+            }
+        }
+        guard settled else { return }
+        recordLayout(key, list)
+    }
+
+    private func currentDesktops(_ list: [DisplayInfo]) -> [String: CGRect] {
+        Dictionary(list.map { ($0.uuid, CGDisplayBounds(Self.desktopDisplay(for: $0.id))) },
+                   uniquingKeysWith: { a, _ in a })
+    }
+
+    private func recordLayout(_ key: String, _ list: [DisplayInfo]) {
+        let rects = currentDesktops(list).mapValues(SavedRect.init)
+        guard savedLayouts[key] != rects else { return }
+        savedLayouts[key] = rects
+        if let data = try? JSONEncoder().encode(savedLayouts) { UserDefaults.standard.set(data, forKey: layoutsKey) }
+    }
+
+    private func restoreSavedLayout(_ saved: [String: SavedRect], _ list: [DisplayInfo]) {
+        var desktops: [CGDirectDisplayID: CGRect] = [:]
+        for d in list {
+            guard let r = saved[d.uuid] else { return }   // a display we have no position for: leave it to macOS
+            desktops[Self.desktopDisplay(for: d.id)] = r.rect
+        }
+        let now = currentDesktops(list)
+        guard list.contains(where: { now[$0.uuid]?.origin != saved[$0.uuid]?.rect.origin }) else { return }
+        debug("restoring saved arrangement for \(list.map(\.name))")
+        applyArrangement(desktops)
+        reload()
     }
 
     /// Preserve which edges touch when either display's logical size changes.
@@ -771,4 +849,11 @@ final class DisplayManager: ObservableObject {
     private func saveProfiles() {
         if let data = try? JSONEncoder().encode(profiles) { UserDefaults.standard.set(data, forKey: profilesKey) }
     }
+}
+
+/// A display's desktop rect in global coordinates, stored with the remembered arrangement.
+struct SavedRect: Codable, Equatable {
+    var x, y, width, height: Double
+    init(_ r: CGRect) { x = r.minX; y = r.minY; width = r.width; height = r.height }
+    var rect: CGRect { CGRect(x: x, y: y, width: width, height: height) }
 }
